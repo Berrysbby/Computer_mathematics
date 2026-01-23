@@ -1,5 +1,3 @@
-# parser.py
-
 import numpy as np
 import pandas as pd
 from pds4_tools import pds4_read
@@ -68,7 +66,7 @@ def parse_to_df(file_name):
         items_15_19 = extract_items(record[5], '15_19')
         
         full_observable = observable_int + observable_frac * 1e-9
-        full_ref_freq = (items_15_19['item_18'] * (2 ** 24) + items_15_19['item_19']) / 1000
+        full_ref_freq = (items_15_19['item_18'] * (2 ** 24) + items_15_19['item_19']) / 1e6
         
         # Добавляем проверку на нулевую частоту
         if full_ref_freq <= 0:
@@ -190,7 +188,7 @@ def parse_ramp_record_binary_correct(record_bytes):
             't_end': t_end,
             'f_start': f_start,
             'ramp_rate': ramp_rate,
-            'tx_station_id': tx_station_id,
+            #'tx_station_id': tx_station_id,
             'ghz_part': ghz_part,
             'freq_mod_1e9': freq_mod_1e9,
             'freq_frac': freq_frac

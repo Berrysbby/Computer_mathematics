@@ -115,6 +115,61 @@ def load_stations_cmt(filepath):
     print(f"Загружено {len(stations)//2} уникальных станций")
     return stations
 
+def load_messenger_orbit(filepath):
+    """
+    Специальная функция для загрузки messenger_orbit.txt
+    Возвращает только функцию позиции (скорость не используется)
+    """
+    print(f"Загрузка messenger орбиты из {filepath}...")
+    
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
+    
+    times = []
+    positions = []
+    
+    for line in lines:
+        if line.startswith('#'):
+            continue
+        
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+            
+        try:
+            jd = float(parts[0])
+            x = float(parts[1])
+            y = float(parts[2])
+            z = float(parts[3])
+            
+            times.append(jd)
+            positions.append([x, y, z])
+        except:
+            continue
+    
+    if not times:
+        raise ValueError(f"Нет данных в файле {filepath}")
+    
+    times = np.array(times)
+    positions = np.array(positions)
+    
+    print(f"  Загружено {len(times)} точек")
+    print(f"  Диапазон JD: {times[0]:.2f} – {times[-1]:.2f}")
+    
+    # Преобразуем время в секунды
+    times_sec = _jd_to_sec(times)
+    
+    pos_func = interp1d(
+        times_sec,
+        positions,
+        axis=0,
+        bounds_error=False,
+        fill_value="extrapolate",
+        kind="cubic"
+    )
+    
+    return pos_func
+
 
 def _get_station_vector_inertial(station_id, t_sec):
     """
@@ -148,7 +203,7 @@ def initialize_data(data_dir="jpl_data"):
     
     _earth_pos = load_jpl_vector_table(os.path.join(data_dir, "earth.txt"))
     _mercury_pos = load_jpl_vector_table(os.path.join(data_dir, "mercury.txt"))
-    _messenger_pos = load_jpl_vector_table(os.path.join(data_dir, "messenger.txt"))
+    _messenger_pos = load_messenger_orbit("messenger_orbit.txt")
     
     print("Загрузка данных JPL Horizons завершена.")
     _stations = load_stations_cmt(os.path.join(data_dir, "earthstns_fx_201023.cmt.txt"))
