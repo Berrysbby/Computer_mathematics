@@ -1,9 +1,9 @@
-# light_time_unified.py
-
 import numpy as np
 from scipy.interpolate import interp1d
 from datetime import datetime, timedelta
 import pandas as pd
+import erfa
+from astropy.time import Time
 import os
 
 # Константы
@@ -115,7 +115,6 @@ def load_stations_cmt(filepath):
     print(f"Загружено {len(stations)//2} уникальных станций")
     return stations
 
-
 def _get_station_vector_inertial(station_id, t_sec):
     """
     Возвращает вектор станции в инерциальной системе (с учетом вращения Земли)
@@ -148,7 +147,7 @@ def initialize_data(data_dir="jpl_data"):
     
     _earth_pos = load_jpl_vector_table(os.path.join(data_dir, "earth.txt"))
     _mercury_pos = load_jpl_vector_table(os.path.join(data_dir, "mercury.txt"))
-    _messenger_pos = load_jpl_vector_table(os.path.join(data_dir, "messenger.txt"))
+    _messenger_pos = load_jpl_vector_table("messenger_orbit.txt")
     
     print("Загрузка данных JPL Horizons завершена.")
     _stations = load_stations_cmt(os.path.join(data_dir, "earthstns_fx_201023.cmt.txt"))
@@ -190,30 +189,101 @@ class LightTimeSolver:
         
         # Гравитационные параметры (км³/с²)
         self.mu_sun = 1.3271244004193938e11
-        """
-        self.mu_planets = {
-            'mercury': 2.20329e4,
-            'venus': 3.24859e5,
-            'earth': 3.986004415e5,
-            'mars': 4.2828372e4,
-            'jupiter': 1.26712767863e8,
-            'saturn': 3.7940626063e7,
-            'uranus': 5.794549007e6,
-            'neptune': 6.836534064e6,
-            'pluto': 9.816e2,
-            'moon': 4.902800066e3
-        }
-        """
 
-    def utc_to_tdb(self, t_utc_seconds):
-        leap_seconds = 36  
-        t_tdb = t_utc_seconds + 32.184 + leap_seconds
-        return t_tdb
+    def utc_to_tdb(self, time_utc):
+        # Константы из Verma
+        Lg = 6.969290134e-10  # Отношение TCG-TT (безразмерное)
+        T_0 = 2443144.5003725  # JD на 1977-01-01 00:00:00 TAI
+        Lb = 1.550519768e-8   # Отношение TCB-TDB (безразмерное)
+        TDB_0 = -6.55e5       # Смещение TDB_0 в секундах
 
-    def tdb_to_utc(self, t_tdb_seconds):
-        leap_seconds = 36
-        t_utc = t_tdb_seconds - 32.184 - leap_seconds
-        return t_utc
+        spice_epoch = datetime(1950, 1, 1, 0, 0, 0)
+        time_dt = spice_epoch + timedelta(seconds=time_utc)
+        time_utc_seconds = time_utc
+    
+        year = time_dt.year
+        month = time_dt.month
+        day = time_dt.day
+    
+        # Дробная часть дня (0.0 = полночь, 0.5 = полдень)
+        fd = (time_dt.hour * 3600 + time_dt.minute * 60 + time_dt.second) / 86400.0
+    
+        # Получаем TAI-UTC в секундах
+        delta_tai = erfa.dat(year, month, day, fd)  # Правильный вызов
+    
+        # 2. TAI = UTC + delta_tai
+        time_tai = time_utc + delta_tai
+        # 2. TAI - TT (постоянное смещение)
+        TT_minus_TAI = 32.184  # секунд
+        time_tt = time_tai + TT_minus_TAI
+    
+        # 3. TT - TDB (упрощённо через astropy)
+        spice_epoch_jd = 2433282.5  
+    
+        # Преобразуем секунды SPICE в JD TT
+        jd_tt = spice_epoch_jd + time_tt / 86400.0
+    
+        # Создаём Time объект в шкале TT
+        t_tt = Time(jd_tt, format='jd', scale='tt')
+    
+        # Преобразуем в TDB
+        t_tdb = t_tt.tdb
+    
+        # Возвращаем в секундах SPICE
+        jd_tdb = t_tdb.jd
+        time_tdb = (jd_tdb - spice_epoch_jd) * 86400.0
+    
+        return time_tdb
+
+    def tdb_to_utc(self, time_tdb):
+        spice_epoch_jd = 2433282.5
+        jd_tdb = spice_epoch_jd + time_tdb / 86400.0
+        
+        # 2. Создаем Time объект в шкале TDB
+        t_tdb = Time(jd_tdb, format='jd', scale='tdb')
+        
+        # 3. Преобразуем TDB -> TT
+        t_tt = t_tdb.tt
+        
+        # 4. Преобразуем TT -> TAI
+        # TT = TAI + 32.184 секунд
+        jd_tt = t_tt.jd
+        time_tt = (jd_tt - spice_epoch_jd) * 86400.0
+        time_tai = time_tt - 32.184  # TAI = TT - 32.184
+        
+        # 5. TAI -> UTC требует итерации, так как delta_tai зависит от UTC
+        # Начальное приближение: UTC ≈ TAI - 37 (примерно для 2015-2020)
+        time_utc_guess = time_tai - 37.0
+        max_iter = 10
+        tolerance = 1e-12
+        
+        for i in range(max_iter):
+            # Преобразуем текущее приближение UTC в datetime
+            spice_epoch = datetime(1950, 1, 1, 0, 0, 0)
+            dt_guess = spice_epoch + timedelta(seconds=time_utc_guess)
+            
+            # Получаем TAI-UTC для этого времени
+            year = dt_guess.year
+            month = dt_guess.month
+            day = dt_guess.day
+            fd = (dt_guess.hour * 3600 + dt_guess.minute * 60 + dt_guess.second) / 86400.0
+            
+            delta_tai = erfa.dat(year, month, day, fd)
+            
+            # Вычисляем новое значение UTC: UTC = TAI - delta_tai
+            time_utc_new = time_tai - delta_tai
+            
+            # Проверяем сходимость
+            if abs(time_utc_new - time_utc_guess) < tolerance:
+                time_utc_guess = time_utc_new
+                break
+            
+            time_utc_guess = time_utc_new
+        
+        else:
+            print(f"Предупреждение: достигнут предел итераций ({max_iter})")
+        
+        return time_utc_guess
 
     def _compute_shapiro_correction(self, r1, r2):
         r1_norm = np.linalg.norm(r1)

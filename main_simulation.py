@@ -137,7 +137,7 @@ def plot_orbits_actual_coordinates(data):
     # Создаем фигуру с двумя subplots
     fig = plt.figure(figsize=(15, 6))
     
-    # 1. 3D график орбит
+    # 1. 3D график орбит (без изменений)
     ax1 = fig.add_subplot(121, projection='3d')
     
     # Строим наши посчитанные координаты (синяя линия)
@@ -167,52 +167,98 @@ def plot_orbits_actual_coordinates(data):
     ax1.legend()
     ax1.grid(True, alpha=0.3)
     
-    # 2. График разницы между расчетными и JPL данными
+    # 2. График разницы между расчетными и JPL данными (ТОЛЬКО ПЕРВЫЕ 3 СУТОК)
     ax2 = fig.add_subplot(122)
     
     # Преобразуем JD во время в днях от начала
     days_from_start = times - times[0]
     
-    ax2.plot(days_from_start, pos_diff, 'g-', linewidth=2, alpha=0.8)
-    ax2.fill_between(days_from_start, 0, pos_diff, alpha=0.3, color='green')
+    # Находим индекс, соответствующий 3 суткам (3 дня)
+    mask_3days = days_from_start <= 3.0
     
-    # Добавляем горизонтальную линию для средней разницы
-    mean_diff = pos_diff.mean()
-    ax2.axhline(y=mean_diff, color='r', linestyle='--', alpha=0.7, 
-                label=f'Средняя: {mean_diff:.2f} км')
+    # Отфильтровываем данные для первых 3 суток
+    days_3days = days_from_start[mask_3days]
+    diff_3days = pos_diff[mask_3days]
     
-    # Находим и отмечаем максимальную разницу
-    max_diff = pos_diff.max()
-    max_idx = np.argmax(pos_diff)
-    ax2.scatter(days_from_start[max_idx], max_diff, color='red', s=50, zorder=5)
-    ax2.annotate(f'Макс: {max_diff:.2f} км', 
-                xy=(days_from_start[max_idx], max_diff),
-                xytext=(10, 10), textcoords='offset points',
-                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+    # Строим график только для 3 суток
+    ax2.plot(days_3days, diff_3days, 'g-', linewidth=2, alpha=0.8)
+    ax2.fill_between(days_3days, 0, diff_3days, alpha=0.3, color='green')
+    
+    # Добавляем горизонтальную линию для средней разницы за 3 суток
+    mean_diff_3days = diff_3days.mean()
+    ax2.axhline(y=mean_diff_3days, color='r', linestyle='--', alpha=0.7, 
+                label=f'Средняя: {mean_diff_3days:.2f} км')
+    
+    # Находим и отмечаем максимальную разницу за 3 суток
+    if len(diff_3days) > 0:
+        max_diff_3days = diff_3days.max()
+        max_idx_3days = np.argmax(diff_3days)
+        ax2.scatter(days_3days[max_idx_3days], max_diff_3days, color='red', s=50, zorder=5)
+        ax2.annotate(f'Макс: {max_diff_3days:.2f} км', 
+                    xy=(days_3days[max_idx_3days], max_diff_3days),
+                    xytext=(10, 10), textcoords='offset points',
+                    bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
     
     ax2.set_xlabel('Время от начала (дни)')
     ax2.set_ylabel('Разница позиций (км)')
-    ax2.set_title('Разница между расчетными и JPL данными MESSENGER')
+    ax2.set_title('Разница между расчетными и JPL данными MESSENGER (первые 3 суток)')
     ax2.grid(True, alpha=0.3)
     ax2.legend()
     
+    # Добавляем вертикальную линию, показывающую границу 3 суток
+    ax2.axvline(x=3.0, color='blue', linestyle=':', alpha=0.5, linewidth=1)
+    ax2.text(3.05, ax2.get_ylim()[1]*0.95, '3 суток', rotation=90, 
+             verticalalignment='top', fontsize=10, color='blue', alpha=0.7)
     
     plt.tight_layout()
     plt.savefig('orbits_comparison.png', dpi=150, bbox_inches='tight')
     print("\nСохранен график: orbits_comparison.png")
-    print(f"  Средняя разница позиций: {mean_diff:.2f} км")
-    print(f"  Максимальная разница позиций: {max_diff:.2f} км")
+    print(f"  Средняя разница позиций за 3 суток: {mean_diff_3days:.2f} км")
+    print(f"  Максимальная разница позиций за 3 суток: {max_diff_3days:.2f} км")
     plt.show()
     
     return traj_sc, traj_jpl, pos_diff
 
 # 5. Запуск
+def save_messenger_orbit_file(times, positions, velocities, filename="messenger_orbit.txt"):
+    """
+    Сохраняет эфемериды MESSENGER в формате, аналогичном JPL
+    """
+    print(f"\nСохранение векторной таблицы MESSENGER в {filename}...")
+    
+    with open(filename, 'w') as f:
+        # Заголовок
+        f.write("JPL Vector Table for MESSENGER Spacecraft\n")
+        f.write("=============================================\n")
+        f.write("Reference frame: Solar System Barycenter (SSB)\n")
+        f.write("Units: km, km/s\n")
+        f.write(f"Start JD: {times[0]:.6f}\n")
+        f.write(f"End JD: {times[-1]:.6f}\n")
+        f.write(f"Number of points: {len(times)}\n")
+        f.write("\n")
+        f.write("JD, X, Y, Z, VX, VY, VZ\n")
+        f.write("$$SOE\n")
+        
+        # Данные
+        for i in range(len(times)):
+            t = times[i]
+            x, y, z = positions[i]
+            vx, vy, vz = velocities[i]
+            
+            f.write(f"{t:.6f}, {x:.6f}, {y:.6f}, {z:.6f}, "
+                   f"{vx:.12f}, {vy:.12f}, {vz:.12f}\n")
+        
+        f.write("$$EOE\n")
+    
+    print(f"  Сохранено {len(times)} точек")
+    print(f"  Диапазон JD: {times[0]:.6f} – {times[-1]:.6f}")
+
 def solve_direct_problem():
     print("Решение прямой задачи для MESSENGER")
 
     start_jd = 2457024.5
-    end_jd   = 2457141.5
-    dt_hours = 0.002     # шаг интегрирования 6 минут
+    end_jd   = 2457028.5
+    dt_hours = 0.002    # шаг интегрирования 6 минут
     dt_days  = dt_hours / 24.0
 
     print(f"Период: {start_jd:.1f} – {end_jd:.1f} JD")
@@ -259,9 +305,11 @@ def solve_direct_problem():
 
     times        = []
     traj_sc     = []
+    traj_sc_vel = []  # ДЛЯ СОХРАНЕНИЯ СКОРОСТИ
     traj_mer    = []
     traj_earth  = []
     traj_messenger_eph = []  # траектория из Messenger
+    traj_messenger_eph_vel = []  # скорость из Messenger
 
     dist_mercury = []
     dist_earth   = []
@@ -275,11 +323,18 @@ def solve_direct_problem():
             times.append(jd)
 
             r_mer = bodies["Mercury"][0](jd)
-            traj_sc.append((r + r_mer).copy())
-
+            v_mer = bodies["Mercury"][1](jd)
             
-            # позиции из Messenger для сравнения
+            # Координаты и скорость КА в SSB
+            pos_sc = r + r_mer
+            vel_sc = v + v_mer
+            
+            traj_sc.append(pos_sc.copy())
+            traj_sc_vel.append(vel_sc.copy())
+            
+            # Позиции и скорости из Messenger для сравнения
             traj_messenger_eph.append(messenger_pos(jd).copy())
+            traj_messenger_eph_vel.append(messenger_vel(jd).copy())
 
             mp = bodies["Mercury"][0](jd)
             ep = bodies["Earth"][0](jd)
@@ -297,6 +352,13 @@ def solve_direct_problem():
         r, v = rk4_step(r, v, jd, dt_days, bodies)
         jd += dt_days
 
+    # Преобразуем в массивы
+    times_array = np.array(times)
+    traj_sc_array = np.array(traj_sc)
+    traj_sc_vel_array = np.array(traj_sc_vel)
+    traj_messenger_eph_array = np.array(traj_messenger_eph)
+    traj_messenger_eph_vel_array = np.array(traj_messenger_eph_vel)
+    
     # анализ
     print("\n4. Анализ")
 
@@ -305,13 +367,16 @@ def solve_direct_problem():
     dist_sun     = np.array(dist_sun)      # Расстояние до Солнца
 
     # вычисляем разницу между интегрированной траекторией и данными из таблиц
-    traj_sc_array = np.array(traj_sc)
-    traj_messenger_eph_array = np.array(traj_messenger_eph)
     pos_diff = np.linalg.norm(traj_sc_array - traj_messenger_eph_array, axis=1)
     
     print(f"  Сравнение с эфемеридами Messenger:")
-    print(f"    Средняя разница = {pos_diff.mean():.2f} км")
-    print(f"    Максимальная разница = {pos_diff.max():.2f} км")
+    print(f"    Средняя разница позиций = {pos_diff.mean():.2f} км")
+    print(f"    Максимальная разница позиций = {pos_diff.max():.2f} км")
+    
+    # Разница скоростей
+    vel_diff = np.linalg.norm(traj_sc_vel_array - traj_messenger_eph_vel_array, axis=1)
+    print(f"    Средняя разница скоростей = {vel_diff.mean():.6f} км/с")
+    print(f"    Максимальная разница скоростей = {vel_diff.max():.6f} км/с")
     
     print(f"\n  КА–Меркурий:")
     print(f"    min = {dist_mercury.min():.1f} км")
@@ -332,24 +397,37 @@ def solve_direct_problem():
 
     print("\n5. Сохранение")
 
+    # Сохраняем векторную таблицу
+    save_messenger_orbit_file(
+        times_array,
+        traj_sc_array,
+        traj_sc_vel_array,
+        filename="messenger_orbit.txt"
+    )
+    
     output_file = "direct_problem.npz"
     np.savez(
         output_file,
-        times=np.array(times),
-        sc_positions=np.array(traj_sc),
-        messenger_ephemeris=np.array(traj_messenger_eph),
+        times=times_array,
+        sc_positions=traj_sc_array,
+        sc_velocities=traj_sc_vel_array,
+        messenger_ephemeris=traj_messenger_eph_array,
+        messenger_velocities=traj_messenger_eph_vel_array,
         mercury_positions=np.array(traj_mer),
         earth_positions=np.array(traj_earth),
         dist_sc_mercury=dist_mercury,
         dist_sc_earth=dist_earth,
         dist_sc_sun=dist_sun,
         position_differences=pos_diff,
+        velocity_differences=vel_diff,
         start_jd=start_jd,
         end_jd=end_jd,
         dt_hours=dt_hours
     )
 
-    print(f"Обработка завершена. Файл с результатами: {output_file}")
+    print(f"\nОбработка завершена. Файлы с результатами:")
+    print(f"  - {output_file} (все данные в бинарном формате)")
+    print(f"  - messenger_orbit.txt (векторная таблица в текстовом формате)")
     
     # Визуализация круговых орбит
     plot_orbits_actual_coordinates(output_file)
@@ -357,5 +435,31 @@ def solve_direct_problem():
     return True
 
 
+def test_messenger_orbit_file():
+    """Тестирование загрузки сохраненного файла"""
+    print("\nТестирование загрузки сохраненного файла messenger_orbit.txt...")
+    
+    try:
+        pos_i, vel_i, t0, t1 = load_jpl_vector_table("messenger_orbit.txt", "Messenger (наши расчеты)")
+        print(f"Успешно загружено! Диапазон JD: {t0:.6f} – {t1:.6f}")
+        
+        # Проверяем интерполяцию
+        test_jd = (t0 + t1) / 2
+        pos = pos_i(test_jd)
+        vel = vel_i(test_jd)
+        print(f"Позиция на JD {test_jd:.6f}:")
+        print(f"  X = {pos[0]:.6f} км")
+        print(f"  Y = {pos[1]:.6f} км")
+        print(f"  Z = {pos[2]:.6f} км")
+        print(f"Скорость на JD {test_jd:.6f}:")
+        print(f"  VX = {vel[0]:.12f} км/с")
+        print(f"  VY = {vel[1]:.12f} км/с")
+        print(f"  VZ = {vel[2]:.12f} км/с")
+        
+    except Exception as e:
+        print(f"Ошибка загрузки: {e}")
+
+
 if __name__ == "__main__":
     solve_direct_problem()
+    test_messenger_orbit_file()
