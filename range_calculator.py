@@ -75,7 +75,7 @@ class RangeComputation:
         
         return segments
     
-    def freq_0(self, t, station_id):
+    def freq_t(self, t, station_id):
         
         df_station = self.station_ramp_data[station_id]
         
@@ -95,14 +95,14 @@ class RangeComputation:
         
         for seg in segments:
             ramp_rate = seg['ramp_rate']
-            
-            freq_integral = (self.freq_0(t_start, station_id) + ramp_rate * (t_end - t_start) / 2) * (t_end - t_start)
-            F_coef = self.F_COEFFICIENT
-            segment_integral = F_coef * freq_integral
+
+            w_i = (t_end - t_start) 
+            freq_integral = self.freq_t(t_start, station_id) + 0.5 * ramp_rate * w_i
+            segment_integral = w_i * freq_integral
             
             total_integral += segment_integral
         
-        return total_integral, 0.0 
+        return self.F_COEFFICIENT * total_integral 
     
     def calculate_range_single(self, light_idx):
         try:
@@ -125,7 +125,7 @@ class RangeComputation:
             M = self.get_code_length_M(n_component)
 
             # Вычисляем интеграл
-            integral, error = self.calculate_integral_analytical(t1, t3, station_id)
+            integral = self.calculate_integral_analytical(t1, t3, station_id)
 
             computed_range = integral % M
 
