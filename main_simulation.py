@@ -2,6 +2,7 @@ import numpy as np
 from scipy.interpolate import interp1d
 import os
 import matplotlib.pyplot as plt
+import csv
 
 # 1. КОНСТАНТЫ
 
@@ -60,11 +61,8 @@ def load_jpl_vector_table(filename, body_name):
     return pos_i, vel_i, times[0], times[-1]
 
 
-
-# 3. ДИНАМИКА
-"""Вычисляет гравитационное ускорение КА от всех тел системы.    Ускорение КА в системе Меркурия
-    r = r_sc - r_mercury
-    Учитывает только гравитацию"""
+# 3. ОСНОВНАЯ ДИНАМИКА
+"""Вычисляет гравитационное ускорение КА от всех тел системы."""
 def acceleration(r, jd, bodies):
     # положение Меркурия в SSB
     r_mer = bodies["Mercury"][0](jd)
@@ -98,7 +96,6 @@ def acceleration(r, jd, bodies):
     return a
 
 
-
 def rk4_step(r, v, jd, dt_days, bodies):
     dt = dt_days * 86400.0
 
@@ -120,8 +117,232 @@ def rk4_step(r, v, jd, dt_days, bodies):
     return r_new, v_new
 
 
-# 4. ФУНКЦИЯ ДЛЯ РИСОВАНИЯ КРУГОВЫХ ОРБИТ
-def plot_orbits_actual_coordinates(data):
+# 4. ВЫЧИСЛЕНИЕ МАТРИЦЫ ПЕРЕХОДА 
+def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies, 
+                                   output_file="state_transition_matrix.csv"):
+    """
+    Вычисляет матрицу перехода состояния 6x6 (Φ(t)) для анализа чувствительности
+    
+    Полная матрица состояния Φ(t) размером 6×6:
+    Φ(t) = [ Φ_rr  Φ_rv ]   [ ∂r/∂r₀  ∂r/∂v₀ ]
+           [ Φ_vr  Φ_vv ] = [ ∂v/∂r₀  ∂v/∂v₀ ]
+    
+    Где:
+    - Φ_rr = ∂r(t)/∂r₀ (3×3) - как положение зависит от начального положения
+    - Φ_rv = ∂r(t)/∂v₀ (3×3) - как положение зависит от начальной скорости
+    - Φ_vr = ∂v(t)/∂r₀ (3×3) - как скорость зависит от начального положения
+    - Φ_vv = ∂v(t)/∂v₀ (3×3) - как скорость зависит от начальной скорости
+    """
+    print("ВЫЧИСЛЕНИЕ МАТРИЦЫ ПЕРЕХОДА СОСТОЯНИЯ")
+    
+    dt_days = dt_hours / 24.0
+    
+    # Маленькое возмущение для численного дифференцирования
+    epsilon = 1e-6  # 1 мм в км
+    
+    # Создаем возмущенные начальные условия
+    perturbations = []
+    
+    # Возмущения по положению (6 компонент: 3 для r, 3 для v)
+    for i in range(3):
+        # Возмущение по положению
+        dr = np.zeros(3)
+        dr[i] = epsilon
+        perturbations.append(('position', i, dr, np.zeros(3)))
+    
+    # Возмущения по скорости
+    for i in range(3):
+        # Возмущение по скорости
+        dv = np.zeros(3)
+        dv[i] = epsilon
+        perturbations.append(('velocity', i, np.zeros(3), dv))
+    
+    print(f"Вычисление матрицы перехода с {len(perturbations)} возмущениями...")
+    print(f"Шаг интегрирования: {dt_hours} часа")
+    print(f"Эпсилон для дифференцирования: {epsilon} км/км/с")
+    
+    # Интегрируем номинальную траекторию
+    print("\n1. Интегрирование номинальной траектории...")
+    r_nom = r0.copy()
+    v_nom = v0.copy()
+    jd = start_jd
+    steps = int((end_jd - start_jd) / dt_days)
+    
+    # Сохраняем номинальные состояния
+    nominal_states = []
+    nominal_times = []
+    
+    for i in range(steps):
+        if i % int(6/dt_hours) == 0:
+            nominal_times.append(jd)
+            nominal_states.append(np.concatenate([r_nom, v_nom]))
+        
+        r_nom, v_nom = rk4_step(r_nom, v_nom, jd, dt_days, bodies)
+        jd += dt_days
+    
+    # Добавляем последнюю точку
+    nominal_times.append(jd)
+    nominal_states.append(np.concatenate([r_nom, v_nom]))
+    
+    nominal_states = np.array(nominal_states)  # (n, 6)
+    nominal_times = np.array(nominal_times)
+    
+    # Интегрируем возмущенные траектории
+    print(f"2. Интегрирование {len(perturbations)} возмущенных траекторий...")
+    perturbed_states = []
+    
+    for pert_idx, (pert_type, coord_idx, dr, dv) in enumerate(perturbations):
+        print(f"  Траектория {pert_idx+1}/{len(perturbations)}: {pert_type}[{coord_idx}]")
+        
+        r_pert = r0 + dr
+        v_pert = v0 + dv
+        jd = start_jd
+        
+        states = []
+        
+        for i in range(steps):
+            if i % int(6/dt_hours) == 0:
+                states.append(np.concatenate([r_pert, v_pert]))
+            
+            r_pert, v_pert = rk4_step(r_pert, v_pert, jd, dt_days, bodies)
+            jd += dt_days
+        
+        # Добавляем последнюю точку
+        states.append(np.concatenate([r_pert, v_pert]))
+        perturbed_states.append(np.array(states))
+    
+    # Вычисляем матрицы перехода численным дифференцированием
+    print("\n3. Вычисление матриц перехода...")
+    
+    # Матрицы состояния для каждого момента времени
+    state_matrices = []  # Список матриц 6x6 для каждого момента времени
+    
+    for t_idx in range(len(nominal_times)):
+        Phi = np.zeros((6, 6))
+        
+        # Для каждого возмущения вычисляем производную
+        for pert_idx, (pert_type, coord_idx, dr, dv) in enumerate(perturbations):
+            # Разность между возмущенным и номинальным состоянием
+            delta_state = perturbed_states[pert_idx][t_idx] - nominal_states[t_idx]
+            
+            # Вычисляем производную (разностная схема)
+            if pert_type == 'position':
+                # Производная по начальному положению
+                Phi[:, coord_idx] = delta_state / epsilon
+            else:  # velocity
+                # Производная по начальной скорости
+                Phi[:, coord_idx + 3] = delta_state / epsilon
+        
+        state_matrices.append(Phi)
+    
+    state_matrices = np.array(state_matrices)  # (n, 6, 6)
+    
+    # Извлекаем отдельные блоки для сохранения
+    Phi_rr_all = state_matrices[:, :3, :3]  # для всех времен
+    Phi_vr_all = state_matrices[:, 3:, :3]  #  для всех времен
+    
+    # Полная матрица в конце
+    final_state_matrix = state_matrices[-1]
+    
+    print(f"\n4. Сохранение результатов в {output_file}...")
+    
+    # Сохраняем результаты в CSV файл
+    with open(output_file, 'w', newline='') as csvfile:
+        writer = csv.writer(csvfile)
+        
+        # Записываем заголовок
+        writer.writerow(["State Transition Matrix Data"])
+        writer.writerow([f"Start JD: {start_jd}"])
+        writer.writerow([f"End JD: {end_jd}"])
+        writer.writerow([f"Epsilon: {epsilon}"])
+        writer.writerow([f"Number of time points: {len(nominal_times)}"])
+        writer.writerow([])
+        
+        # Записываем метаданные
+        writer.writerow(["TIME_POINTS"])
+        for t in nominal_times:
+            writer.writerow([t])
+        writer.writerow([])
+        
+        # Записываем номинальные состояния
+        writer.writerow(["NOMINAL_STATES"])
+        for i in range(len(nominal_times)):
+            row = [nominal_times[i]] + list(nominal_states[i])
+            writer.writerow(row)
+        writer.writerow([])
+        
+        # Записываем матрицы состояния
+        writer.writerow(["STATE_MATRICES"])
+        writer.writerow(["time_index,row,col,value"])
+        for t_idx in range(len(nominal_times)):
+            for i in range(6):
+                for j in range(6):
+                    writer.writerow([t_idx, i, j, state_matrices[t_idx, i, j]])
+        writer.writerow([])
+        
+        # Записываем финальную матрицу состояния
+        writer.writerow(["FINAL_STATE_MATRIX"])
+        writer.writerow(["row,col,value"])
+        for i in range(6):
+            for j in range(6):
+                writer.writerow([i, j, final_state_matrix[i, j]])
+        writer.writerow([])
+        
+        # Записываем Phi_rr_all
+        writer.writerow(["PHI_RR_ALL"])
+        writer.writerow(["time_index,i,j,value"])
+        for t_idx in range(len(nominal_times)):
+            for i in range(3):
+                for j in range(3):
+                    writer.writerow([t_idx, i, j, Phi_rr_all[t_idx, i, j]])
+        writer.writerow([])
+        
+        # Записываем Phi_vr_all
+        writer.writerow(["PHI_VR_ALL"])
+        writer.writerow(["time_index,i,j,value"])
+        for t_idx in range(len(nominal_times)):
+            for i in range(3):
+                for j in range(3):
+                    writer.writerow([t_idx, i, j, Phi_vr_all[t_idx, i, j]])
+    
+    print(f"\nМатрица перехода успешно вычислена и сохранена в {output_file}!")
+    print(f"  Размер state_matrices: {state_matrices.shape}")
+    print(f"  Размер Phi_rr_all: {Phi_rr_all.shape}")
+    print(f"  Размер Phi_vr_all: {Phi_vr_all.shape}")
+    print(f"  Размер final_state_matrix: {final_state_matrix.shape}")
+    
+    # Пример как получить отдельные блоки
+    Phi = final_state_matrix
+    Phi_rr = Phi[:3, :3]  
+    Phi_rv = Phi[:3, 3:]  
+    Phi_vr = Phi[3:, :3]  
+    Phi_vv = Phi[3:, 3:]  
+    
+    print(f"\nБлоки из final_state_matrix:")
+    print(f"  Phi_rr (dr/dr0): {Phi_rr.shape}")
+    print(f"  Phi_rv (dr/dv0): {Phi_rv.shape}")
+    print(f"  Phi_vr (dv/dr0): {Phi_vr.shape}")
+    print(f"  Phi_vv (dv/dv0): {Phi_vv.shape}")
+    
+    # Анализ матрицы
+    print(f"\nАнализ матрицы перехода:")
+    print(f"  Норма Phi_rr: {np.linalg.norm(Phi_rr):.6f}")
+    print(f"  Норма Phi_rv: {np.linalg.norm(Phi_rv):.6f}")
+    print(f"  Норма Phi_vr: {np.linalg.norm(Phi_vr):.6f}")
+    print(f"  Норма Phi_vv: {np.linalg.norm(Phi_vv):.6f}")
+    
+    return {
+        'state_matrices': state_matrices,
+        'Phi_rr_all': Phi_rr_all,
+        'Phi_vr_all': Phi_vr_all,
+        'final_state_matrix': final_state_matrix,
+        'times': nominal_times,
+        'nominal_states': nominal_states
+    }
+
+
+# 5. ФУНКЦИЯ ДЛЯ РИСОВАНИЯ КРУГОВЫХ ОРБИТ
+def plot_orbits_actual_coordinates(data, save_plot=True, show_plot=True):
     """Строит 3D график орбит и график разницы между расчетными и JPL данными"""
     
     if isinstance(data, str):
@@ -211,15 +432,22 @@ def plot_orbits_actual_coordinates(data):
              verticalalignment='top', fontsize=10, color='blue', alpha=0.7)
     
     plt.tight_layout()
-    plt.savefig('orbits_comparison.png', dpi=150, bbox_inches='tight')
-    print("\nСохранен график: orbits_comparison.png")
-    print(f"  Средняя разница позиций за 3 суток: {mean_diff_3days:.2f} км")
-    print(f"  Максимальная разница позиций за 3 суток: {max_diff_3days:.2f} км")
-    plt.show()
+    
+    if save_plot:
+        plt.savefig('orbits_comparison.png', dpi=150, bbox_inches='tight')
+        print("\nСохранен график: orbits_comparison.png")
+        print(f"  Средняя разница позиций за 3 суток: {mean_diff_3days:.2f} км")
+        print(f"  Максимальная разница позиций за 3 суток: {max_diff_3days:.2f} км")
+    
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
     
     return traj_sc, traj_jpl, pos_diff
 
-# 5. Запуск
+
+# 6. ЗАПУСК СИМУЛЯЦИИ
 def save_messenger_orbit_file(times, positions, velocities, filename="messenger_orbit.txt"):
     """
     Сохраняет эфемериды MESSENGER в формате, аналогичном JPL
@@ -253,16 +481,19 @@ def save_messenger_orbit_file(times, positions, velocities, filename="messenger_
     print(f"  Сохранено {len(times)} точек")
     print(f"  Диапазон JD: {times[0]:.6f} – {times[-1]:.6f}")
 
-def solve_direct_problem():
-    print("Решение прямой задачи для MESSENGER")
 
-    start_jd = 2457024.5
-    end_jd   = 2457028.5
-    dt_hours = 0.002    # шаг интегрирования 6 минут
-    dt_days  = dt_hours / 24.0
-
+def run_simulation(plot_results=True, save_plots=True, show_plots=True, 
+                   start_jd=2457024.5, end_jd=2457028.5, dt_hours=0.002,
+                   compute_state_matrix_separately=True,
+                   spacecraft_file="messenger.txt"):
+    """
+    Запускает полную симуляцию движения MESSENGER"""
+    print("Решение прямой задачи для космического аппарата")
+    print(f"Файл с начальными положениями: {spacecraft_file}")
     print(f"Период: {start_jd:.1f} – {end_jd:.1f} JD")
     print(f"Шаг: {dt_hours} часа")
+
+    dt_days = dt_hours / 24.0
 
     print("\n1. Загрузка векторных таблиц")
     base = "jpl_data"
@@ -274,7 +505,7 @@ def solve_direct_problem():
         "Venus":   (GM_VENUS,   "venus.txt"),
         "Earth":   (GM_EARTH,   "earth.txt"),
         "Jupiter": (GM_JUPITER, "jupiter.txt"),
-        "Messenger": (0.0,      "messenger.txt")
+        "Spacecraft": (0.0,     spacecraft_file)  # Изменено здесь
     }
 
     for name, (gm, fname) in files.items():
@@ -283,33 +514,32 @@ def solve_direct_problem():
             bodies[name] = (pos, vel, gm)
         except Exception as e:
             print(f"  Ошибка загрузки {fname}: {e}")
-            if name != "Messenger":
+            if name != "Spacecraft":  # Изменено здесь
                 raise e
 
-    if "Messenger" not in bodies:
-        raise FileNotFoundError("Файл messenger.txt не найден в директории jpl_data")
+    if "Spacecraft" not in bodies:  # Изменено здесь
+        raise FileNotFoundError(f"Файл {spacecraft_file} не найден в директории jpl_data")
     
-    print("\n2. Используем векторную таблицу MESSENGER из файла messenger.txt")
+    print(f"\n2. Используем векторную таблицу космического аппарата из файла {spacecraft_file}")
     
-    #интерполяторы для Messenger
-    messenger_pos = bodies["Messenger"][0]
-    messenger_vel = bodies["Messenger"][1]
+    # интерполяторы для космического аппарата
+    spacecraft_pos = bodies["Spacecraft"][0]  # Изменено здесь
+    spacecraft_vel = bodies["Spacecraft"][1]  # Изменено здесь
     
     # начальные условия
-    r = messenger_pos(start_jd) - bodies["Mercury"][0](start_jd)
-    v = messenger_vel(start_jd) - bodies["Mercury"][1](start_jd)
+    r = spacecraft_pos(start_jd) - bodies["Mercury"][0](start_jd)
+    v = spacecraft_vel(start_jd) - bodies["Mercury"][1](start_jd)
 
+    print("\n3. Интегрирование траектории")
     
     # интегрирование
-    print("\n3. Интегрирование")
-
     times        = []
     traj_sc     = []
-    traj_sc_vel = []  # ДЛЯ СОХРАНЕНИЯ СКОРОСТИ
+    traj_sc_vel = []
     traj_mer    = []
     traj_earth  = []
-    traj_messenger_eph = []  # траектория из Messenger
-    traj_messenger_eph_vel = []  # скорость из Messenger
+    traj_spacecraft_eph = []  # Изменено здесь
+    traj_spacecraft_eph_vel = []  # Изменено здесь
 
     dist_mercury = []
     dist_earth   = []
@@ -332,9 +562,9 @@ def solve_direct_problem():
             traj_sc.append(pos_sc.copy())
             traj_sc_vel.append(vel_sc.copy())
             
-            # Позиции и скорости из Messenger для сравнения
-            traj_messenger_eph.append(messenger_pos(jd).copy())
-            traj_messenger_eph_vel.append(messenger_vel(jd).copy())
+            # Позиции и скорости из космического аппарата для сравнения
+            traj_spacecraft_eph.append(spacecraft_pos(jd).copy())  # Изменено здесь
+            traj_spacecraft_eph_vel.append(spacecraft_vel(jd).copy())  # Изменено здесь
 
             mp = bodies["Mercury"][0](jd)
             ep = bodies["Earth"][0](jd)
@@ -356,8 +586,8 @@ def solve_direct_problem():
     times_array = np.array(times)
     traj_sc_array = np.array(traj_sc)
     traj_sc_vel_array = np.array(traj_sc_vel)
-    traj_messenger_eph_array = np.array(traj_messenger_eph)
-    traj_messenger_eph_vel_array = np.array(traj_messenger_eph_vel)
+    traj_spacecraft_eph_array = np.array(traj_spacecraft_eph)  # Изменено здесь
+    traj_spacecraft_eph_vel_array = np.array(traj_spacecraft_eph_vel)  # Изменено здесь
     
     # анализ
     print("\n4. Анализ")
@@ -367,14 +597,14 @@ def solve_direct_problem():
     dist_sun     = np.array(dist_sun)      # Расстояние до Солнца
 
     # вычисляем разницу между интегрированной траекторией и данными из таблиц
-    pos_diff = np.linalg.norm(traj_sc_array - traj_messenger_eph_array, axis=1)
+    pos_diff = np.linalg.norm(traj_sc_array - traj_spacecraft_eph_array, axis=1)  # Изменено здесь
     
-    print(f"  Сравнение с эфемеридами Messenger:")
+    print(f"  Сравнение с эфемеридами космического аппарата:")
     print(f"    Средняя разница позиций = {pos_diff.mean():.2f} км")
     print(f"    Максимальная разница позиций = {pos_diff.max():.2f} км")
     
     # Разница скоростей
-    vel_diff = np.linalg.norm(traj_sc_vel_array - traj_messenger_eph_vel_array, axis=1)
+    vel_diff = np.linalg.norm(traj_sc_vel_array - traj_spacecraft_eph_vel_array, axis=1)  # Изменено здесь
     print(f"    Средняя разница скоростей = {vel_diff.mean():.6f} км/с")
     print(f"    Максимальная разница скоростей = {vel_diff.max():.6f} км/с")
     
@@ -395,14 +625,14 @@ def solve_direct_problem():
     print(f"    min = {dist_sun.min()/1e6:.3f} млн км")
     print(f"    max = {dist_sun.max()/1e6:.3f} млн км")
 
-    print("\n5. Сохранение")
+    print("\n5. Сохранение результатов")
 
     # Сохраняем векторную таблицу
     save_messenger_orbit_file(
         times_array,
         traj_sc_array,
         traj_sc_vel_array,
-        filename="messenger_orbit.txt"
+        filename="spacecraft_orbit.txt"  # Изменено здесь
     )
     
     output_file = "direct_problem.npz"
@@ -411,8 +641,8 @@ def solve_direct_problem():
         times=times_array,
         sc_positions=traj_sc_array,
         sc_velocities=traj_sc_vel_array,
-        messenger_ephemeris=traj_messenger_eph_array,
-        messenger_velocities=traj_messenger_eph_vel_array,
+        messenger_ephemeris=traj_spacecraft_eph_array,  # Изменено здесь
+        messenger_velocities=traj_spacecraft_eph_vel_array,  # Изменено здесь
         mercury_positions=np.array(traj_mer),
         earth_positions=np.array(traj_earth),
         dist_sc_mercury=dist_mercury,
@@ -422,17 +652,64 @@ def solve_direct_problem():
         velocity_differences=vel_diff,
         start_jd=start_jd,
         end_jd=end_jd,
-        dt_hours=dt_hours
+        dt_hours=dt_hours,
+        spacecraft_file=spacecraft_file  # Добавлено здесь
     )
 
     print(f"\nОбработка завершена. Файлы с результатами:")
     print(f"  - {output_file} (все данные в бинарном формате)")
-    print(f"  - messenger_orbit.txt (векторная таблица в текстовом формате)")
+    print(f"  - messenger_orbit.txt (векторная таблица в текстовом формате)")  # Изменено здесь
     
-    # Визуализация круговых орбит
-    plot_orbits_actual_coordinates(output_file)
+    # Вычисление матрицы перехода отдельно (если требуется)
+    state_matrix_results = None
+    if compute_state_matrix_separately:
+        print("\n" + "="*60)
+        print("НАЧИНАЕМ ВЫЧИСЛЕНИЕ МАТРИЦЫ ПЕРЕХОДА ОТДЕЛЬНО")
+        print("="*60)
+        
+        # Используем начальные условия в системе Меркурия
+        r0_state = spacecraft_pos(start_jd) - bodies["Mercury"][0](start_jd)  # Изменено здесь
+        v0_state = spacecraft_vel(start_jd) - bodies["Mercury"][1](start_jd)  # Изменено здесь
+        
+        state_matrix_results = compute_state_transition_matrix(
+            r0=r0_state,
+            v0=v0_state,
+            start_jd=start_jd,
+            end_jd=end_jd,
+            dt_hours=dt_hours,
+            bodies=bodies,
+            output_file="state_transition_matrix.csv"
+        )
     
-    return True
+    # Визуализация круговых орбит (если включено)
+    if plot_results:
+        plot_orbits_actual_coordinates(output_file, save_plot=save_plots, show_plot=show_plots)
+    
+    # Возвращаем результаты
+    results = {
+        'times': times_array,
+        'sc_positions': traj_sc_array,
+        'sc_velocities': traj_sc_vel_array,
+        'spacecraft_ephemeris': traj_spacecraft_eph_array,  # Изменено здесь
+        'spacecraft_velocities': traj_spacecraft_eph_vel_array,  # Изменено здесь
+        'mercury_positions': np.array(traj_mer),
+        'earth_positions': np.array(traj_earth),
+        'dist_sc_mercury': dist_mercury,
+        'dist_sc_earth': dist_earth,
+        'dist_sc_sun': dist_sun,
+        'position_differences': pos_diff,
+        'velocity_differences': vel_diff,
+        'start_jd': start_jd,
+        'end_jd': end_jd,
+        'dt_hours': dt_hours,
+        'spacecraft_file': spacecraft_file,  # Добавлено здесь
+        'output_file': output_file
+    }
+    
+    if state_matrix_results is not None:
+        results['state_matrix'] = state_matrix_results
+    
+    return results
 
 
 def test_messenger_orbit_file():
@@ -440,7 +717,7 @@ def test_messenger_orbit_file():
     print("\nТестирование загрузки сохраненного файла messenger_orbit.txt...")
     
     try:
-        pos_i, vel_i, t0, t1 = load_jpl_vector_table("messenger_orbit.txt", "Messenger (наши расчеты)")
+        pos_i, vel_i, t0, t1 = load_jpl_vector_table("messenger_orbit.txt", "Spacecraft (наши расчеты)")
         print(f"Успешно загружено! Диапазон JD: {t0:.6f} – {t1:.6f}")
         
         # Проверяем интерполяцию
@@ -460,6 +737,41 @@ def test_messenger_orbit_file():
         print(f"Ошибка загрузки: {e}")
 
 
+# Сохраняем старую функцию для обратной совместимости
+def solve_direct_problem():
+    """Алиас для обратной совместимости"""
+    return run_simulation()
+
+
 if __name__ == "__main__":
-    solve_direct_problem()
+    # Запуск с параметрами по умолчанию
+    results = run_simulation(compute_state_matrix_separately=True)
     test_messenger_orbit_file()
+    
+    # Пример как использовать матрицы состояния из результатов
+    if 'state_matrix' in results:
+        print("ИНФОРМАЦИЯ О МАТРИЦЕ ПЕРЕХОДА:")
+        
+        state_matrix_data = results['state_matrix']
+        
+        # Пример как получить отдельные блоки
+        if 'final_state_matrix' in state_matrix_data:
+            Phi = state_matrix_data['final_state_matrix']
+            
+            # Извлекаем отдельные блоки
+            Phi_rr = Phi[:3, :3]  
+            Phi_rv = Phi[:3, 3:]  
+            Phi_vr = Phi[3:, :3]  
+            Phi_vv = Phi[3:, 3:]  
+            
+            print(f"\nPhi_rr = dr/dr0")
+            print(Phi_rr)
+            
+            print(f"\nPhi_rv = dr/dv0")
+            print(Phi_rv)
+            
+            print(f"\nPhi_vr = dv/dr0")
+            print(Phi_vr)
+            
+            print(f"\nPhi_vv = dv/dv0")
+            print(Phi_vv)
