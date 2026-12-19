@@ -309,6 +309,50 @@ class OrbitRefinement:
 
         df_range = pd.read_csv(RANGE_FILE)
         differences = df_range["difference_m"].to_numpy(dtype=float)
+
+        # Диагностический вывод первых наблюдений и рассчитанных дальностей.
+        print("\n  ПЕРВЫЕ 10 ДАЛЬНОСТЕЙ:")
+        print(
+            "  № | DSS | Наблюдаемая, км | Рассчитанная, км | "
+            "Разность (расч.-набл.), м"
+        )
+
+        df_light_for_print = df_light
+        rows_to_print = min(10, len(df_range), len(df_light_for_print))
+
+        for i in range(rows_to_print):
+            range_row = df_range.iloc[i]
+            light_row = df_light_for_print.iloc[i]
+
+            station_id = light_row.get(
+                "station_id",
+                range_row.get("station_id", "н/д")
+            )
+            observed_km = float(range_row["observed_range_m"]) / 1000.0
+            computed_km = float(range_row["computed_range_m"]) / 1000.0
+            difference_m = float(range_row["difference_m"])
+
+            print(
+                f"  {i + 1:2d} | {str(station_id):>6} | "
+                f"{observed_km:16.6f} | {computed_km:16.6f} | "
+                f"{difference_m:22.3f}"
+            )
+
+        if len(df_range):
+            observed_ranges_m = df_range["observed_range_m"].to_numpy(dtype=float)
+            computed_ranges_m = df_range["computed_range_m"].to_numpy(dtype=float)
+
+            print("\n  Статистика наблюдаемых дальностей:")
+            print(
+                f"    min = {observed_ranges_m.min() / 1000.0:.6f} км, "
+                f"max = {observed_ranges_m.max() / 1000.0:.6f} км, "
+                f"среднее = {observed_ranges_m.mean() / 1000.0:.6f} км"
+            )
+            print(
+                f"    Рассчитанные: min = {computed_ranges_m.min() / 1000.0:.6f} км, "
+                f"max = {computed_ranges_m.max() / 1000.0:.6f} км"
+            )
+
         if len(differences):
             print(
                 f"  Дальности: {len(differences)} наблюдений, "

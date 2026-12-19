@@ -3,6 +3,7 @@ import sympy as sp
 import os
 import matplotlib.pyplot as plt
 import csv
+import math
 from functools import lru_cache
 import spiceypy as spice
 
@@ -300,16 +301,22 @@ def _make_cached_planet_bodies(times, positions, velocities):
     """Создаёт функции состояния с кубической интерполяцией Эрмита."""
     names = tuple(PLANETARY_NAIF_IDS)
     bodies = {}
+    # Отдельная неизменяемая временная сетка для поиска интервала.
+    # bisect_right не вызывает нативный np.searchsorted, на котором
+    # в Windows-процессе возникал access violation.
+    times_for_search = tuple(float(value) for value in times)
     for body_index, name in enumerate(names):
         p = positions[body_index]
         v = velocities[body_index]
 
-        def state_at(jd, p=p, v=v, times=times):
+        def state_at(jd, p=p, v=v, times=times, search_times=times_for_search):
+            from bisect import bisect_right
+
             jd = float(jd)
-            if jd < times[0] - 1e-12 or jd > times[-1] + 1e-12:
+            if jd < search_times[0] - 1e-12 or jd > search_times[-1] + 1e-12:
                 raise ValueError(f"JD {jd:.10f} вне диапазона кэша планетных эфемерид")
-            i = int(np.searchsorted(times, jd, side="right") - 1)
-            i = max(0, min(i, len(times) - 2))
+            i = bisect_right(search_times, jd) - 1
+            i = max(0, min(i, len(search_times) - 2))
             h = times[i + 1] - times[i]
 
             if not np.isfinite(h) or h <= 0.0:
@@ -379,14 +386,60 @@ def validate_planetary_ephemeris_cache(cached_bodies, start_jd, end_jd, sample_c
 # Список тел с ненулевыми гравитационными параметрами формируется из bodies;
 # Spacecraft/Messenger рассматривается как пробное тело с пренебрежимо малой массой.
 
+def _safe_vector_norm3(vector, context):
+    """Безопасная норма 3D-вектора с диагностикой некорректных значений.
+
+    math.hypot не обращается к нативной реализации np.linalg.norm.
+    Дополнительно проверяем размерность и конечность входных координат,
+    чтобы при проблеме получить обычное Python-исключение с контекстом.
+    """
+    values = np.asarray(vector, dtype=float)
+    if values.shape != (3,):
+        raise ValueError(
+            f"Некорректный 3D-вектор ({context}): shape={values.shape}, "
+            f"value={values!r}"
+        )
+    if not all(math.isfinite(float(value)) for value in values):
+        raise FloatingPointError(
+            f"Неконечные координаты при вычислении расстояния ({context}): "
+            f"vector={values!r}"
+        )
+    return math.hypot(float(values[0]), float(values[1]), float(values[2]))
+
+
+def _validate_eih_state(x_a, v_a, jd, body_a_name):
+    """Проверяет состояние тела перед вычислением ЭИХ-ускорения."""
+    for label, vector in (("position", x_a), ("velocity", v_a)):
+        values = np.asarray(vector, dtype=float)
+        if values.shape != (3,) or not all(
+            math.isfinite(float(value)) for value in values
+        ):
+            raise FloatingPointError(
+                f"Некорректное состояние тела {body_a_name or 'MESSENGER'} "
+                f"на JD {jd:.12f}: {label}={values!r}, shape={values.shape}"
+            )
+
+
 def _massive_body_states(jd, bodies):
     """Возвращает барицентрические состояния и GM всех массивных тел."""
     states = {}
     for name, (pos_i, vel_i, gm) in bodies.items():
         if name.lower() in ("spacecraft", "messenger") or gm <= 0.0:
             continue
-        states[name] = (np.asarray(pos_i(jd), dtype=float),
-                        np.asarray(vel_i(jd), dtype=float), float(gm))
+        # Копии гарантируют, что вычисления EIH не работают с массивами,
+        # принадлежащими интерполятору/кэшу эфемерид.
+        position = np.array(pos_i(jd), dtype=np.float64, copy=True)
+        velocity = np.array(vel_i(jd), dtype=np.float64, copy=True)
+        if position.shape != (3,) or velocity.shape != (3,):
+            raise ValueError(
+                f"Некорректная размерность состояния {name}: "
+                f"position={position.shape}, velocity={velocity.shape}"
+            )
+        if not np.all(np.isfinite(position)) or not np.all(np.isfinite(velocity)):
+            raise FloatingPointError(
+                f"Состояние массивного тела {name} содержит NaN/Inf на JD {jd:.12f}"
+            )
+        states[name] = (position, velocity, float(gm))
     if not states:
         raise ValueError("Для расчёта ЭИХ не найдено массивных тел")
     return states
@@ -401,7 +454,9 @@ def _newtonian_accelerations(massive_states):
             if name_b == name_a:
                 continue
             delta = x_b - x_a
-            distance = np.linalg.norm(delta)
+            distance = _safe_vector_norm3(
+                delta, f"_newtonian_accelerations: {name_a} - {name_b}"
+            )
             if distance <= 1e-15:
                 raise ValueError(f"Совпадающие координаты тел {name_a} и {name_b}")
             a_newton += gm_b * delta / distance**3
@@ -417,11 +472,16 @@ def _potential_sums(massive_states):
         for name_b, (x_b, _v_b, gm_b) in massive_states.items():
             if name_b == name_a:
                 continue
-            distance = np.linalg.norm(x_a - x_b)
+            distance = _safe_vector_norm3(
+                x_a - x_b, f"_potential_sums: {name_a} - {name_b}"
+            )
             if distance > 1e-15:
                 value += gm_b / distance
         potentials[name_a] = value
     return potentials
+
+
+EIH_DIAGNOSTIC_CALLS = 0
 
 
 def eih_barycentric_acceleration(x_a, v_a, jd, bodies, massive_states=None,
@@ -440,8 +500,50 @@ def eih_barycentric_acceleration(x_a, v_a, jd, bodies, massive_states=None,
     if potential_sums is None:
         potential_sums = _potential_sums(massive_states)
 
-    x_a = np.asarray(x_a, dtype=float)
-    v_a = np.asarray(v_a, dtype=float)
+    # Используем независимые непрерывные float64-массивы. Это также защищает
+    # исходное состояние интегратора от случайного изменения внутри EIH.
+    x_a = np.array(x_a, dtype=np.float64, copy=True, order="C")
+    v_a = np.array(v_a, dtype=np.float64, copy=True, order="C")
+    _validate_eih_state(x_a, v_a, jd, body_a_name)
+
+    # Диагностика входных массивов EIH. Проверяем значения скалярно через
+    # math.isfinite, чтобы исключить NumPy reduction (np.all) из места сбоя.
+    global EIH_DIAGNOSTIC_CALLS
+    EIH_DIAGNOSTIC_CALLS += 1
+    diagnostic_enabled = os.environ.get("MESSENGER_EIH_DIAGNOSTICS", "1") == "1"
+    diagnostic_every = max(1, int(os.environ.get("MESSENGER_EIH_DIAGNOSTIC_EVERY", "500")))
+
+    for source_name, (source_position, source_velocity, source_gm) in massive_states.items():
+        pos = np.asarray(source_position)
+        vel = np.asarray(source_velocity)
+        if pos.shape != (3,) or vel.shape != (3,):
+            raise ValueError(
+                f"Некорректная размерность состояния {source_name} в EIH: "
+                f"position={pos.shape}, velocity={vel.shape}"
+            )
+        # Снимки метаданных до проверки значений: dtype, strides, ownership,
+        # contiguity и writeability помогают выявить неожиданные представления.
+        if diagnostic_enabled and EIH_DIAGNOSTIC_CALLS % diagnostic_every == 0:
+            with open("eih_array_diagnostics.log", "a", encoding="utf-8") as diag:
+                diag.write(
+                    f"CALL={EIH_DIAGNOSTIC_CALLS} JD={jd:.12f} BODY={source_name} "
+                    f"pos(dtype={pos.dtype}, shape={pos.shape}, strides={pos.strides}, "
+                    f"C={pos.flags.c_contiguous}, own={pos.flags.owndata}, "
+                    f"write={pos.flags.writeable}) "
+                    f"vel(dtype={vel.dtype}, shape={vel.shape}, strides={vel.strides}, "
+                    f"C={vel.flags.c_contiguous}, own={vel.flags.owndata}, "
+                    f"write={vel.flags.writeable}) "
+                    f"x_a={x_a.tolist()} v_a={v_a.tolist()} "
+                    f"pos={pos.tolist()} vel={vel.tolist()} gm={float(source_gm):.16e}\n"
+                )
+        # Не используем np.isfinite/np.all в диагностическом участке.
+        pos_finite = all(math.isfinite(float(value)) for value in pos)
+        vel_finite = all(math.isfinite(float(value)) for value in vel)
+        if not pos_finite or not vel_finite or not math.isfinite(float(source_gm)):
+            raise FloatingPointError(
+                f"Некорректные данные массивного тела {source_name} в EIH, JD={jd:.12f}; "
+                f"pos={pos.tolist()}, vel={vel.tolist()}, gm={source_gm}"
+            )
     a_a = np.zeros(3)
     c2 = C_AU_DAY**2
 
@@ -449,7 +551,10 @@ def eih_barycentric_acceleration(x_a, v_a, jd, bodies, massive_states=None,
     for name_c, (x_c, _v_c, gm_c) in massive_states.items():
         if name_c == body_a_name:
             continue
-        r_ac = np.linalg.norm(x_a - x_c)
+        r_ac = _safe_vector_norm3(
+            x_a - x_c,
+            f"EIH potential: {body_a_name or 'MESSENGER'} - {name_c}, JD={jd:.12f}"
+        )
         if r_ac > 1e-15:
             potential_a += gm_c / r_ac
 
@@ -457,7 +562,10 @@ def eih_barycentric_acceleration(x_a, v_a, jd, bodies, massive_states=None,
         if name_b == body_a_name:
             continue
         delta_ba = x_b - x_a             # направление от A к B
-        distance = np.linalg.norm(delta_ba)
+        distance = _safe_vector_norm3(
+            delta_ba,
+            f"EIH distance: {body_a_name or 'MESSENGER'} - {name_b}, JD={jd:.12f}"
+        )
         if distance <= 1e-15:
             raise ValueError(f"Совпадающие координаты тела A и {name_b}")
 
@@ -522,6 +630,63 @@ def acceleration(r, v, jd, bodies, environment=None):
         potential_sums=potential_sums
     )
     return a_sc_ssb - a_mer_ssb
+
+
+def test_eih_stability(bodies, relative_state, jd, repeats=1000):
+    """Многократно вычисляет EIH на неизменном состоянии для диагностики падения."""
+    relative_state = np.array(relative_state, dtype=np.float64, copy=True)
+    if relative_state.shape != (6,) or not np.all(np.isfinite(relative_state)):
+        raise ValueError("Для теста EIH требуется конечный relative_state формы (6,)")
+    if repeats < 1:
+        raise ValueError("Число повторений теста EIH должно быть положительным")
+
+    r_mer = np.array(bodies["Mercury"][0](jd), dtype=np.float64, copy=True)
+    v_mer = np.array(bodies["Mercury"][1](jd), dtype=np.float64, copy=True)
+    massive_states = _massive_body_states(jd, bodies)
+    newtonian_accelerations = _newtonian_accelerations(massive_states)
+    potential_sums = _potential_sums(massive_states)
+    a_mer_ssb = eih_barycentric_acceleration(
+        r_mer, v_mer, jd, bodies, massive_states, newtonian_accelerations,
+        body_a_name="Mercury", potential_sums=potential_sums
+    )
+    environment = {
+        "r_mer": r_mer,
+        "v_mer": v_mer,
+        "massive_states": massive_states,
+        "newtonian_accelerations": newtonian_accelerations,
+        "potential_sums": potential_sums,
+        "a_mer_ssb": a_mer_ssb,
+    }
+
+    print("\nТЕСТ УСТОЙЧИВОСТИ EIH")
+    print(f"JD: {jd:.12f}; повторений: {repeats}")
+    print("Состояние MESSENGER относительно Меркурия [AU, AU/day]:")
+    print(np.array2string(relative_state, precision=16))
+
+    first_acceleration = None
+    for index in range(repeats):
+        current_acceleration = acceleration(
+            relative_state[:3], relative_state[3:], jd, bodies, environment
+        )
+        if current_acceleration.shape != (3,) or not np.all(np.isfinite(current_acceleration)):
+            raise FloatingPointError(
+                f"Некорректное ускорение EIH на повторении {index + 1}: "
+                f"{current_acceleration!r}"
+            )
+        if first_acceleration is None:
+            first_acceleration = current_acceleration.copy()
+        elif not np.array_equal(current_acceleration, first_acceleration):
+            if not np.allclose(current_acceleration, first_acceleration, rtol=1e-13, atol=1e-15):
+                raise RuntimeError(
+                    f"EIH даёт разные результаты на одинаковом состоянии; "
+                    f"повторение {index + 1}"
+                )
+        if (index + 1) % max(1, repeats // 10) == 0:
+            print(f"  Выполнено {index + 1}/{repeats} вычислений EIH")
+
+    print("Тест EIH завершён без ошибки.")
+    print("Ускорение [AU/day^2]:", np.array2string(first_acceleration, precision=16))
+    return first_acceleration
 
 
 # Таблица Бутчера Dormand–Prince 8-го порядка (DP8).
@@ -625,7 +790,8 @@ def integrate_rk8(r0, v0, start_jd, end_jd, dt_hours, bodies, output_times):
 
 # 4. ВЫЧИСЛЕНИЕ МАТРИЦЫ ПЕРЕХОДА 
 def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies,
-                                   output_file="state_transition_matrix.csv"):
+                                   output_file="state_transition_matrix.csv",
+                                   calculate_phi=True):
     """Интегрирует траекторию и матрицу перехода совместно.
 
     Матрица Phi удовлетворяет вариационному уравнению:
@@ -657,6 +823,38 @@ def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies,
         sample_indices.append(steps)
     nominal_times = start_jd + np.asarray(sample_indices, dtype=float) * dt_days
 
+    if not calculate_phi:
+        print("\nДИАГНОСТИЧЕСКИЙ РЕЖИМ: ИНТЕГРИРОВАНИЕ БЕЗ МАТРИЦЫ PHI")
+        print("Интегрируются только 6 компонент состояния MESSENGER.")
+        states_by_index = {0: np.concatenate((r0, v0)).astype(np.float64, copy=True)}
+        wanted_indices = set(sample_indices)
+        state = states_by_index[0].copy()
+        for step_index in range(1, steps + 1):
+            step_jd = start_jd + (step_index - 1) * dt_days
+            state = rk8_step(state, step_jd, dt_days, bodies)
+            if not np.all(np.isfinite(state)):
+                raise FloatingPointError(
+                    f"Неконечное состояние без Phi на шаге {step_index}/{steps}; "
+                    f"JD={step_jd:.12f}; state={state!r}"
+                )
+            if step_index in wanted_indices:
+                states_by_index[step_index] = state.copy()
+            if step_index % max(1, steps // 20) == 0 or step_index == steps:
+                print(f"  Без Phi: {step_index}/{steps} шагов "
+                      f"({100.0 * step_index / steps:.1f}%)")
+        nominal_states = np.asarray(
+            [states_by_index[index] for index in sample_indices], dtype=np.float64
+        )
+        print(f"Интегрирование без Phi завершено: {len(nominal_times)} контрольных точек.")
+        return {
+            "state_matrices": None,
+            "Phi_rr_all": None,
+            "Phi_vr_all": None,
+            "final_state_matrix": None,
+            "times": nominal_times,
+            "nominal_states": nominal_states,
+        }
+
     # Шаги разностей подобраны так, чтобы превышать шум округления float64,
     # но оставаться малыми относительно масштаба орбиты и скорости.
     epsilon_position = 1e-9       # AU, около 150 м
@@ -669,7 +867,30 @@ def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies,
     print("Число интегрируемых уравнений: 42 (6 состояния + 36 элементов Phi)")
     print("На каждой стадии DP8: 1 основное + 6 вспомогательных вычислений ускорения")
 
+    diagnostic_step = 0
+    diagnostic_stage = -1
+
     def augmented_derivative(augmented_state, jd):
+        # Подробная диагностика вариационных уравнений. Номер шага и стадии
+        # выводится до вычислений, чтобы лог сохранил последнюю достигнутую точку.
+        if diagnostic_step and diagnostic_step % 250 == 0:
+            print(
+                f"[PHI DEBUG] шаг={diagnostic_step}/{steps}, "
+                f"стадия DP8={diagnostic_stage + 1}/{len(DP8_B)}, JD={jd:.12f}",
+                flush=True
+            )
+        if not np.all(np.isfinite(augmented_state[6:])):
+            raise FloatingPointError(
+                f"Неконечная Phi до вычисления производной: шаг={diagnostic_step}, "
+                f"стадия={diagnostic_stage + 1}, JD={jd:.12f}"
+            )
+        # Перехватываем переполнение/NaN до передачи координат в динамическую
+        # модель и выводим эпоху и текущие компоненты состояния.
+        if not all(math.isfinite(float(value)) for value in augmented_state[:6]):
+            raise FloatingPointError(
+                f"Неконечное состояние MESSENGER на стадии DP8, JD={jd:.12f}: "
+                f"state={augmented_state[:6]!r}"
+            )
         state = augmented_state[:6]
         phi = augmented_state[6:].reshape(6, 6)
         position = state[:3]
@@ -708,11 +929,25 @@ def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies,
             )
             jacobian[3:, column] = (shifted_acc - acc) / epsilons[column]
 
+        if not np.all(np.isfinite(jacobian)):
+            raise FloatingPointError(
+                f"Неконечный Якобиан: шаг={diagnostic_step}, "
+                f"стадия={diagnostic_stage + 1}, JD={jd:.12f}"
+            )
         phi_derivative = jacobian @ phi
+        if not np.all(np.isfinite(phi_derivative)):
+            raise FloatingPointError(
+                f"Неконечная производная Phi: шаг={diagnostic_step}, "
+                f"стадия={diagnostic_stage + 1}, JD={jd:.12f}; "
+                f"max|Phi|={np.max(np.abs(phi)):.6e}; "
+                f"max|A@Phi|={np.max(np.abs(phi_derivative)):.6e}"
+            )
         state_derivative = np.concatenate((velocity, acc))
         return np.concatenate((state_derivative, phi_derivative.ravel()))
 
-    def augmented_rk8_step(augmented_state, jd):
+    def augmented_rk8_step(augmented_state, jd, step_number):
+        nonlocal diagnostic_step, diagnostic_stage
+        diagnostic_step = step_number
         stages = []
         for i in range(len(DP8_B)):
             stage_state = augmented_state.copy()
@@ -723,6 +958,7 @@ def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies,
                         weighted_sum += DP8_A[i, j] * stages[j]
                 stage_state += dt_days * weighted_sum
             stage_jd = jd + DP8_C[i] * dt_days
+            diagnostic_stage = i
             stages.append(augmented_derivative(stage_state, stage_jd))
 
         result = augmented_state.copy()
@@ -740,10 +976,28 @@ def compute_state_transition_matrix(r0, v0, start_jd, end_jd, dt_hours, bodies,
 
     jd = float(start_jd)
     for step_index in range(1, steps + 1):
-        augmented_state = augmented_rk8_step(augmented_state, jd)
+        augmented_state = augmented_rk8_step(augmented_state, jd, step_index)
+        if not all(math.isfinite(float(value)) for value in augmented_state):
+            state_values = augmented_state[:6]
+            phi_values = augmented_state[6:]
+            finite_phi = all(math.isfinite(float(value)) for value in phi_values)
+            raise FloatingPointError(
+                f"Неконечный результат шага интегрирования {step_index}/{steps}; "
+                f"JD={jd:.12f}; state={state_values!r}; "
+                f"матрица Phi конечна={finite_phi}"
+            )
         jd = start_jd + step_index * dt_days
         if step_index in wanted:
             states_by_index[step_index] = augmented_state.copy()
+        if step_index % 250 == 0 or step_index == steps:
+            phi_now = augmented_state[6:].reshape(6, 6)
+            print(
+                f"  Phi DEBUG: шаг {step_index}/{steps}; "
+                f"max|state|={np.max(np.abs(augmented_state[:6])):.6e}; "
+                f"max|Phi|={np.max(np.abs(phi_now)):.6e}; "
+                f"||Phi||_inf={np.linalg.norm(phi_now, ord=np.inf):.6e}",
+                flush=True
+            )
         if step_index % output_stride == 0 or step_index == steps:
             print(f"  Выполнено {step_index}/{steps} шагов ({100.0 * step_index / steps:.1f}%)")
 
@@ -979,7 +1233,10 @@ def run_simulation(plot_results=True, save_plots=True, show_plots=True,
                    start_jd=2457024.5, end_jd=2457028.5, dt_hours=0.002,
                    compute_state_matrix_separately=True,
                    spacecraft_file="msgr_final.bsp",
-                   initial_state=None):
+                   initial_state=None,
+                   calculate_phi=True,
+                   eih_test_repeats=0,
+                   eih_test_only=False):
     """
     Запускает полную симуляцию движения MESSENGER"""
     print("Решение прямой задачи для космического аппарата")
@@ -1061,7 +1318,21 @@ def run_simulation(plot_results=True, save_plots=True, show_plots=True,
         v = initial_state[3:].copy()
         print("  Используется переданное скорректированное начальное состояние.")
 
-    print("\n3. Совместное интегрирование траектории и матрицы перехода")
+    if eih_test_repeats:
+        test_eih_stability(
+            bodies=bodies,
+            relative_state=np.concatenate((r, v)),
+            jd=start_jd,
+            repeats=int(eih_test_repeats),
+        )
+        if eih_test_only:
+            print("Диагностический тест EIH завершён; интегрирование не запускалось.")
+            return {"eih_test_passed": True}
+
+    if calculate_phi:
+        print("\n3. Совместное интегрирование траектории и матрицы перехода")
+    else:
+        print("\n3. Диагностическое интегрирование только траектории (без Phi)")
 
     # Сохраняем именно начальное состояние до интегрирования.
     r0_state = r.copy()
@@ -1074,7 +1345,8 @@ def run_simulation(plot_results=True, save_plots=True, show_plots=True,
         end_jd=end_jd,
         dt_hours=dt_hours,
         bodies=bodies,
-        output_file="state_transition_matrix.csv"
+        output_file="state_transition_matrix.csv",
+        calculate_phi=calculate_phi
     )
 
     # Номинальная траектория уже получена в рамках интегрирования 42 уравнений.
@@ -1195,15 +1467,19 @@ def run_simulation(plot_results=True, save_plots=True, show_plots=True,
     print(f"  - {output_file} (все данные в бинарном формате)")
     print(f"  - spacecraft_orbit.txt (векторная таблица в текстовом формате)")
     
-    # NPZ используется least_square_method.py для интерполяции Phi_rr.
-    np.savez(
-        "state_transition_matrix.npz",
-        times=state_matrix_results["times"],
-        state_matrices=state_matrix_results["state_matrices"],
-        final_state_matrix=state_matrix_results["final_state_matrix"],
-        nominal_states=state_matrix_results["nominal_states"]
-    )
-    print("Матрица перехода сохранена в state_transition_matrix.npz")
+    # Файл матрицы создаётся только при расчёте Phi. Режим без Phi
+    # предназначен для диагностики и не должен оставлять ложную матрицу.
+    if state_matrix_results["state_matrices"] is not None:
+        np.savez(
+            "state_transition_matrix.npz",
+            times=state_matrix_results["times"],
+            state_matrices=state_matrix_results["state_matrices"],
+            final_state_matrix=state_matrix_results["final_state_matrix"],
+            nominal_states=state_matrix_results["nominal_states"]
+        )
+        print("Матрица перехода сохранена в state_transition_matrix.npz")
+    else:
+        print("Матрица перехода не рассчитывалась (диагностический режим без Phi).")
 
     # Визуализация круговых орбит (если включено)
     if plot_results:
