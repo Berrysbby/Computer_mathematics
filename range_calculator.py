@@ -19,8 +19,7 @@ class RangeComputation:
         self.df_ramps = pd.read_csv(ramp_tables)
         self.df_odf = pd.read_csv(odf_data)
 
-        self.F_COEFFICIENT = 221 / 2 * 749 
-        self.ru_to_m = 0.142
+        self.F_COEFFICIENT = 221 / (2 * 749)
 
         self._prepare_data()
         
@@ -87,6 +86,8 @@ class RangeComputation:
                 f_start = row['ramp_start_freq']
                 ramp_rate = row['ramp_rate']
                 return f_start + ramp_rate * (t - ramp_start)
+        
+        raise ValueError(f"Время {t} не попадает ни в одну рампу станции {station_id}")
     
     def calculate_integral_analytical(self, t_start, t_end, station_id):
         segments = self.get_ramp_segments_for_interval(t_start, t_end, station_id)
@@ -94,11 +95,12 @@ class RangeComputation:
         total_integral = 0.0
         
         for seg in segments:
-            ramp_rate = seg['ramp_rate']
-
-            w_i = (t_end - t_start) 
-            freq_integral = self.freq_t(t_start, station_id) + 0.5 * ramp_rate * w_i
-            segment_integral = w_i * freq_integral
+            a = seg['overlap_start']
+            b = seg['overlap_end']
+            w_i = b - a
+            
+            f_at_a = seg['f_start'] + seg['ramp_rate'] * (a - seg['ramp_start'])
+            segment_integral = w_i * (f_at_a + 0.5 * seg['ramp_rate'] * w_i)
             
             total_integral += segment_integral
         
@@ -126,6 +128,8 @@ class RangeComputation:
 
             # Вычисляем интеграл
             integral = self.calculate_integral_analytical(t1, t3, station_id)
+            freq_hz = self.freq_t(t1, station_id)
+            ru_to_m = self.C / (2 * self.get_conversion_factor_F(freq_hz))
 
             computed_range = integral % M
 
@@ -145,9 +149,9 @@ class RangeComputation:
                 'computed_range_ru': computed_range,
                 'observed_range_ru': observed_range,
                 'difference_ru': difference,
-                'computed_range_m': computed_range * self.ru_to_m,
-                'observed_range_m': observed_range * self.ru_to_m,
-                'difference_m': difference * self.ru_to_m,
+                'computed_range_m': computed_range * ru_to_m,
+                'observed_range_m': observed_range * ru_to_m,
+                'difference_m': difference * ru_to_m,
             }
             
             return result
@@ -194,6 +198,7 @@ class RangeComputation:
 
         diff_ru = df_results['difference_ru']
         diff_stats = diff_ru.describe()
+        diff_stats_m = df_results['difference_m'].describe()
 
         print(f"\nРАЗНОСТИ (вычисл. - наблюд.):")
         print(f"  Среднее: {diff_stats['mean']:.6f} range units")
@@ -201,9 +206,9 @@ class RangeComputation:
         print(f"  Max: {diff_stats['max']:.6f}")
 
         print("\n")
-        print(f"  Среднее: {self.ru_to_m * diff_stats['mean']:.6f} meters")
-        print(f"  Min: {self.ru_to_m * diff_stats['min']:.6f}")
-        print(f"  Max: {self.ru_to_m * diff_stats['max']:.6f}")
+        print(f"  Среднее: {diff_stats_m['mean']:.6f} meters")
+        print(f"  Min: {diff_stats_m['min']:.6f}")
+        print(f"  Max: {diff_stats_m['max']:.6f}")
 
 def main():
     try:

@@ -1,13 +1,15 @@
-
 import numpy as np
 import pandas as pd
 import subprocess
 import sys
 import io
-import re
+import traceback
+from datetime import datetime
 import os
 from contextlib import redirect_stdout
 import main_simulation as dynamics
+import phi_worker
+import light_time
 
 from scipy.interpolate import interp1d
 
@@ -20,11 +22,10 @@ CONV_TOL = 1e-6
 START_JD = 2457024.5
 JD_SPICE_EPOCH = 2433282.5
 
-DYNAMICS_SCRIPT = "main_simulation.py"
-INTEGRATION_WORKER_SCRIPT = "integration_worker.py"
-INTEGRATION_INPUT_FILE = "integration_input.npz"
-INTEGRATION_OUTPUT_FILE = "integration_output.npz"
-INTEGRATION_LOG_FILE = "integration_worker.log"
+END_JD = 2457028.5
+DT_HOURS = 0.002
+PHI_WORKER_SCRIPT = "phi_worker.py"
+PHI_LOG_FILE = "phi_worker.log"
 LIGHT_TIME_SCRIPT = "light_time.py"
 RANGE_SCRIPT = "range_calculator.py"
 
@@ -33,40 +34,6 @@ LIGHT_TIME_FILE = "light_time_results.csv"
 RANGE_FILE = "range_results.csv"
 STM_FILE = "state_transition_matrix.npz"
 
-
-
-
-class _ProgressOnlyOutput:
-    """Показывает только контрольные отметки интегрирования из прямой задачи."""
-
-    def __init__(self):
-        self.buffer = ""
-        self.next_mark = 25
-
-    def write(self, value):
-        self.buffer += str(value)
-        while "\n" in self.buffer:
-            line, self.buffer = self.buffer.split("\n", 1)
-            match = re.search(r"Выполнено\s+(\d+)/(\d+)", line)
-            if not match:
-                continue
-
-            completed = int(match.group(1))
-            total = int(match.group(2))
-            percent = 100.0 * completed / total if total else 0.0
-
-            if self.next_mark <= 100 and percent + 1e-9 >= self.next_mark:
-                print(
-                    f"  Интегрирование: {self.next_mark}%",
-                    file=sys.__stdout__
-                )
-                self.next_mark += 25
-
-    def flush(self):
-        pass
-
-
-# КЛАСС ДЛЯ УТОЧНЕНИЯ ОРБИТЫ
 
 class OrbitRefinement:
 
@@ -82,8 +49,6 @@ class OrbitRefinement:
         self.history = []
 
         # Однократная загрузка исходного состояния из SPICE.
-        # Подробный диагностический вывод main_simulation здесь не нужен:
-        # при отдельном запуске main_simulation.py он останется без изменений.
         with redirect_stdout(io.StringIO()):
             self._load_initial_state_from_spice()
 
@@ -163,21 +128,49 @@ class OrbitRefinement:
             corrected_velocity
         ))
 
-    # ЗАГРУЗКА МАТРИЦ ВАРИАЦИЙ
+    def _run_phi(self, initial_state, log):
+        iteration = len(self.history) + 1
+        checkpoint = ("phi_checkpoint.npz" if iteration == 1
+                      else f"phi_checkpoint_mnk_{iteration}.npz")
+        # Знак минус у первой координаты не должен восприниматься как опция.
+        state_arg = ",".join(format(x, ".17g") for x in initial_state)
+        env = os.environ.copy()
+        for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                    "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env[key] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        print(f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S} | Итерация {iteration} | {checkpoint} ===",
+              file=log, flush=True)
+        subprocess.run([
+            sys.executable, "-X", "faulthandler", "-u", PHI_WORKER_SCRIPT,
+            "--start-jd", str(START_JD), "--end-jd", str(END_JD),
+            "--dt-hours", str(DT_HOURS), "--checkpoint", checkpoint,
+            "--initial-state=" + state_arg,
+        ], env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
+        return checkpoint
 
-    def _load_variational_matrices(self):
-        if not __import__("os").path.isfile(STM_FILE):
-            raise FileNotFoundError(
-                f"Не найден файл матрицы перехода: {STM_FILE}"
-            )
+    def _load_phi_and_orbit(self, checkpoint, initial_state):
+        # В контрольной точке каждый отсчёт содержит 6 компонент и 36 элементов Phi.
+        steps = round((END_JD - START_JD) * 24 / DT_HOURS)
+        stride = max(1, round(0.5 / DT_HOURS))
+        expected = np.append(np.arange(0, steps, stride), steps)
+        with np.load(checkpoint, allow_pickle=False) as data:
+            samples = data["sampled_augmented"]
+            if (int(data["step"]) != steps or float(data["start_jd"]) != START_JD
+                    or float(data["end_jd"]) != END_JD or float(data["dt_hours"]) != DT_HOURS
+                    or not np.array_equal(data["initial_state"], initial_state)
+                    or not np.array_equal(data["sampled_indices"], expected)
+                    or samples.shape != (len(expected), 42)
+                    or not np.isfinite(samples).all()
+                    or not np.array_equal(samples[0, :6], initial_state)
+                    or not np.array_equal(samples[-1], data["augmented_state"])):
+                raise ValueError(f"Неполная или несовместимая контрольная точка {checkpoint}")
 
-        with np.load(STM_FILE) as var:
-            self.phi_times = var["times"]
-            # Берем все 6 столбцов верхнего блока Phi (3x6).
-            # Первые три столбца отвечают за начальное положение,
-            # последние три — за начальную скорость.
-            self.phi_r = var["state_matrices"][:, :3, :]
-
+        times = START_JD + expected * (DT_HOURS / 24.0)
+        states = samples[:, :6]
+        matrices = samples[:, 6:].reshape(-1, 6, 6)
+        self.phi_times = times
+        self.phi_r = matrices[:, :3, :]
         self.phi_interp = interp1d(
             self.phi_times,
             self.phi_r,
@@ -186,119 +179,45 @@ class OrbitRefinement:
             fill_value="extrapolate"
         )
 
-    # ЗАПУСК РАСЧЕТНОГО КОНВЕЙЕРА
+        # Для light_time нужна барицентрическая траектория, в checkpoint она относительно Меркурия.
+        bodies, sc_pos, _ = phi_worker.build_bodies(START_JD, END_JD)
+        mer_pos, mer_vel, _ = bodies["Mercury"]
+        positions = states[:, :3] + np.array([mer_pos(t) for t in times])
+        velocities = states[:, 3:] + np.array([mer_vel(t) for t in times])
+        dynamics.save_messenger_orbit_file(times, positions, velocities, filename=ORBIT_FILE)
+        np.savez(STM_FILE, times=times, state_matrices=matrices,
+                 final_state_matrix=matrices[-1], nominal_states=states)
+        return np.linalg.norm(positions - np.array([sc_pos(t) for t in times]), axis=1)
 
     def run_pipeline(self):
-        # Интегрирование запускается в отдельном Python-процессе.
-        # Если нативная библиотека аварийно завершится, основной процесс МНК
-        # останется жив и сможет вывести код завершения worker-процесса.
         initial_state = self.get_corrected_initial_state()
-        end_jd = 2457028.5
-        dt_hours = 0.002
+        with open(PHI_LOG_FILE, "a", encoding="utf-8", buffering=1) as log:
+            try:
+                checkpoint = self._run_phi(initial_state, log)
+                with redirect_stdout(log):
+                    position_differences = self._load_phi_and_orbit(checkpoint, initial_state)
+            except Exception as error:
+                traceback.print_exc(file=log)
+                code = f" (код {error.returncode})" if isinstance(error, subprocess.CalledProcessError) else ""
+                raise SystemExit(f"Ошибка расчёта Phi{code}. Подробности в {PHI_LOG_FILE}") from None
 
-        for stale_file in (INTEGRATION_OUTPUT_FILE,):
-            if os.path.exists(stale_file):
-                os.remove(stale_file)
-
-        np.savez(
-            INTEGRATION_INPUT_FILE,
-            initial_state=initial_state,
-            start_jd=START_JD,
-            end_jd=end_jd,
-            dt_hours=dt_hours,
-        )
-
-        print("  Запуск отдельного процесса интегрирования...")
-        worker_env = os.environ.copy()
-        # Ограничиваем число потоков BLAS/OpenMP в дочернем процессе.
-        # Это диагностическая мера против нестабильности нативных библиотек.
-        worker_env["OPENBLAS_NUM_THREADS"] = "1"
-        worker_env["OMP_NUM_THREADS"] = "1"
-        worker_env["MKL_NUM_THREADS"] = "1"
-        worker_env["NUMEXPR_NUM_THREADS"] = "1"
-        worker_env["PYTHONFAULTHANDLER"] = "1"
-
-        if os.path.exists(INTEGRATION_LOG_FILE):
-            os.remove(INTEGRATION_LOG_FILE)
-
-        worker = subprocess.run(
-            [sys.executable, "-X", "faulthandler", INTEGRATION_WORKER_SCRIPT],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=worker_env,
-            check=False,
-        )
-
-        if worker.returncode != 0:
-            print("\nОШИБКА: отдельный процесс интегрирования завершился аварийно.")
-            print(f"Код завершения процесса: {worker.returncode}")
-            print(f"Диагностический лог: {INTEGRATION_LOG_FILE}")
-            if os.path.isfile(INTEGRATION_LOG_FILE):
-                with open(INTEGRATION_LOG_FILE, "r", encoding="utf-8", errors="replace") as log:
-                    log_lines = log.read().splitlines()
-                print("Последние сообщения интегратора:")
-                for line in log_lines[-60:]:
-                    print(f"  {line}")
-            else:
-                print("Лог worker не создан. Вывод процесса:")
-                for line in worker.stdout.splitlines()[-30:]:
-                    print(f"  {line}")
-            raise RuntimeError(
-                "Интегрирование не завершилось. Причину см. в integration_worker.log."
-            )
-
-        # Прогресс читаем из отдельного лога после завершения worker.
-        if os.path.isfile(INTEGRATION_LOG_FILE):
-            with open(INTEGRATION_LOG_FILE, "r", encoding="utf-8", errors="replace") as log:
-                worker_lines = log.read().splitlines()
-            next_mark = 25
-            for line in worker_lines:
-                match = re.search(r"Выполнено\s+(\d+)/(\d+)", line)
-                if match:
-                    completed, total = map(int, match.groups())
-                    percent = 100.0 * completed / total if total else 0.0
-                    if next_mark <= 100 and percent + 1e-9 >= next_mark:
-                        print(f"  Интегрирование: {next_mark}%")
-                        next_mark += 25
-
-        if not os.path.isfile(INTEGRATION_OUTPUT_FILE):
-            raise RuntimeError(
-                "Worker завершился без ошибки, но не создал integration_output.npz."
-            )
-
-        with np.load(INTEGRATION_OUTPUT_FILE, allow_pickle=False) as data:
-            times = data["times"].copy()
-            position_differences = data["position_differences"].copy()
-            state_matrix_times = data["state_matrix_times"].copy()
-            state_matrices = data["state_matrices"].copy()
-
-        # Матрица перехода для МНК должна соответствовать текущему beta.
-        self._load_variational_matrices()
-
-        # Дочерние скрипты запускаются тихо только из МНК.
-        subprocess.run(
-            [sys.executable, LIGHT_TIME_SCRIPT],
-            check=True,
-            stdout=subprocess.DEVNULL
-        )
-        subprocess.run(
-            [sys.executable, RANGE_SCRIPT],
-            check=True,
-            stdout=subprocess.DEVNULL
-        )
+        for script, output in [(LIGHT_TIME_SCRIPT, LIGHT_TIME_FILE), (RANGE_SCRIPT, RANGE_FILE)]:
+            # Оба скрипта могут перехватить исключение и вернуть код 0.
+            previous = os.stat(output).st_mtime_ns if os.path.exists(output) else None
+            subprocess.run([sys.executable, script], check=True, stdout=subprocess.DEVNULL,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            if not os.path.isfile(output) or os.stat(output).st_mtime_ns == previous:
+                raise RuntimeError(f"{script} не обновил {output}")
 
         position_differences_km = position_differences * dynamics.AU_KM
         print(
             "  Прямая задача: "
-            f"{len(times)} точек, "
+            f"{len(self.phi_times)} точек, "
             f"среднее отклонение от SPICE = {position_differences_km.mean():.3f} км, "
             f"максимальное = {position_differences_km.max():.3f} км"
         )
         print(
-            f"  Матрица Phi: {len(state_matrix_times)} временных точек, сохранена"
+            f"  Матрица Phi: {len(self.phi_times)} временных точек, сохранена"
         )
 
         df_light = pd.read_csv(LIGHT_TIME_FILE)
@@ -364,10 +283,9 @@ class OrbitRefinement:
 
     # ПОЛОЖЕНИЕ НАЗЕМНОЙ СТАНЦИИ
 
-    def _station_position(self, station_id):
-        # Пока используется прежний фиксированный вектор станции.
-        # Координаты заданы в км.
-        return np.array([-2353.621, -4641.341, 3677.052]) / dynamics.AU_KM
+    def _station_position(self, station_id, t3_tdb_seconds):
+        # SSB/J2000 at reception, in AU like the spacecraft position.
+        return light_time.get_station_vector(station_id, t3_tdb_seconds) / dynamics.AU_KM
 
     # ВЫЧИСЛЕНИЕ ОДНОЙ СТРОКИ ЯКОБИАНА
 
@@ -380,7 +298,7 @@ class OrbitRefinement:
         )
 
         r_sc = pos_interp(t2_jd)
-        r_st = self._station_position(row["station_id"])
+        r_st = self._station_position(row["station_id"], row["t3_tdb_seconds"])
 
         rho = r_st - r_sc
         distance = np.linalg.norm(rho)
@@ -473,6 +391,9 @@ class OrbitRefinement:
             + self.beta[6]
         )
 
+        with redirect_stdout(io.StringIO()):
+            light_time.initialize_data(spacecraft_file=ORBIT_FILE)
+
         for i in range(n):
             A[i] = self.compute_jacobian_row(
                 i,
@@ -535,6 +456,11 @@ class OrbitRefinement:
                 print("  Сходимость достигнута.")
                 break
 
+        # Оценить окончательное состояние без ещё одной поправки МНК.
+        print("\nПроверка RMS после последней поправки", flush=True)
+        self.run_pipeline()
+        _, _, rms = self.build_jacobian_and_residuals()
+
         return {
             "beta": self.beta.copy(),
             "rms": rms,
@@ -545,6 +471,7 @@ class OrbitRefinement:
 # ЗАПУСК ПРОГРАММЫ
 
 def main():
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
     refiner = OrbitRefinement()
     result = refiner.refine_orbit()
 
